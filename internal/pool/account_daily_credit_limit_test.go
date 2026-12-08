@@ -63,6 +63,25 @@ func TestAccountDailyCreditLimitDisabledUnblocksAndNoPickReportsCreditCap(t *tes
 	}
 }
 
+func TestAccountDailyCreditLimitRecoversViaSchedulerRefreshOrder(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "g1", Domain: "www.workbuddy.ai", AccessToken: "tok"})
+	p.SetCredits("g1", 500, 500)
+	p.SetAccountDailyCreditLimits(0, map[string]float64{"global": 29}, nil)
+
+	p.NoteModelCost("g1", "glm-5.4", 30.0, 1000)
+	if got := p.PickExcludingForRealm(nil, "glm-5.4", "global"); got != nil {
+		t.Fatalf("expected g1 blocked after hitting limit, got %v", got)
+	}
+
+	// Production scheduler calls ReenableIfCredits BEFORE SetCreditsSnapshot.
+	p.ReenableIfCredits("g1", 530, 530)
+	p.SetCreditsSnapshot("g1", CreditsSnapshot{Remain: 530, Total: 530})
+	if got := p.PickExcludingForRealm(nil, "glm-5.4", "global"); got == nil || got.UID != "g1" {
+		t.Fatalf("expected g1 unblocked when ReenableIfCredits observes earned credits, got %v", got)
+	}
+}
+
 func TestGlobalRuleRecomputedWhenAuthAttachedAfterStateLoad(t *testing.T) {
 	dir := t.TempDir()
 	stateFile := dir + "/state.json"

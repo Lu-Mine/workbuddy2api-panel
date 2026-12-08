@@ -152,6 +152,8 @@ func (p *Pool) Revive(uid string) bool {
 	// 点完按钮的账号仍被 degradeUntil 挡在池外（frozen = disabled || 降权中）。
 	e.consecutiveFails = 0
 	e.degradeUntil = time.Time{}
+	e.creditCapBlocked = false
+	e.dailyCreditUsed = 0
 	p.dirty.Store(true)
 	return true
 }
@@ -219,11 +221,21 @@ func (p *Pool) ReenableIfCredits(uid string, remain, total int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
+		prev := e.credits
 		if remain > 0 && !e.disabled {
 			p.reviveCoolingLocked(e, remain, total)
 		} else {
 			e.credits = remain
 			e.creditsTotal = total
+		}
+		if remain > prev && e.creditCapBlocked {
+			e.creditCapBlocked = false
+			e.dailyCreditUsed = 0
+			e.dailyCreditDay = cst.Day(time.Now())
+			if strings.HasPrefix(e.reason, "account_daily_credit_limit") {
+				e.reason = ""
+			}
+			log.Printf("[pool] account %s earned credits (%d -> %d), cleared daily credit cap cooldown", logfmt.UID8(uid), prev, remain)
 		}
 		e.creditsRemainder = 0 // 权威余额整写：亚积分余量作废
 		// ReenableIfCredits 只有聚合余额上下文；到期明细必须由 SetCreditsSnapshot
