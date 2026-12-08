@@ -353,6 +353,17 @@ func (p *Pool) SetAccountDailyCreditLimits(def float64, byRealm, overrides map[s
 	p.accountDailyCreditLimit = def
 	p.accountDailyCreditByRealm = byRealm
 	p.accountDailyCreditOverrides = overrides
+	// 限额关闭（<=0）时顺手解除历史残留的 creditCapBlocked，避免关闭限额后账号仍被旧标记锁死。
+	cleared := false
+	for _, e := range p.byUID {
+		if e.creditCapBlocked && p.accountCreditLimitLocked(e) <= 0 {
+			e.creditCapBlocked = false
+			cleared = true
+		}
+	}
+	if cleared {
+		p.dirty.Store(true)
+	}
 }
 
 // SetRemainingPriorityEnabled 注入余量优先选号开关。
@@ -392,12 +403,12 @@ func (p *Pool) creditCapBlockedLocked(e *entry) bool {
 	if e == nil {
 		return false
 	}
-	if e.creditCapBlocked {
-		return true
-	}
 	lim := p.accountCreditLimitLocked(e)
 	if lim <= 0 {
 		return false
+	}
+	if e.creditCapBlocked {
+		return true
 	}
 	return e.dailyCreditDay == cst.Day(time.Now()) && e.dailyCreditUsed >= lim
 }
@@ -680,7 +691,16 @@ func (p *Pool) Remove(uid string) *auth.Auth {
 // 调用方必须已持有 p.mu；Add 与 SyncToDir 共用此 upsert 逻辑。
 func (p *Pool) upsertLocked(a *auth.Auth) {
 	if e, ok := p.byUID[a.UID]; ok {
+		prevRealm := ""
+		if e.a != nil {
+			prevRealm = e.a.Realm()
+		}
 		e.a = a // 保留 credits/cooling 状态
+		// 启动恢复 state.json 时条目先挂占位凭证（默认 realm=cn），applyRulesLocked
+		// 按占位 realm 展开会漏掉 global:* 规则；换上真实凭证且 realm 变化时重算规则。
+		if len(e.ruleIDs) > 0 && a != nil && a.Realm() != prevRealm {
+			p.recomputeRulesLocked()
+		}
 		return
 	}
 	if e, ok := p.parked[a.UID]; ok {
@@ -688,6 +708,9 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
 		delete(p.parked, a.UID)
 		e.a = a
 		p.byUID[a.UID] = e
+		if len(e.ruleIDs) > 0 {
+			p.recomputeRulesLocked()
+		}
 		p.dirty.Store(true)
 		return
 	}

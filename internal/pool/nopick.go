@@ -20,6 +20,7 @@ type NoPick struct {
 	Cooling      int // 账号级冷却（模型级冷却走 model_blocked，不在此处）
 	RulesBlocked int // 被 model_rules 挡住（人工规则，不自愈，不是冷却）
 	InFlightFull int // 在途名额占满（pool.max_in_flight）
+	CreditCap    int // 单账号日出账限额拦截（pool.account_daily_credit_limit*）
 	Reserve      int // 保留积分停牌（pool.reserve_credits，默认 10）
 	Floor        int // 积分保底（pool.credit_floor，默认 0 = 关闭）
 	Tried        int // 本次请求已试过（MaxRotate 轮转）
@@ -27,8 +28,12 @@ type NoPick struct {
 
 // String 紧凑单行，供日志与 503 的 gateway_hint 直接引用。
 func (n NoPick) String() string {
-	return fmt.Sprintf("total=%d healthy=%d cooling=%d rules_blocked=%d paused=%d disabled=%d in_flight_full=%d reserve=%d floor=%d tried=%d",
+	s := fmt.Sprintf("total=%d healthy=%d cooling=%d rules_blocked=%d paused=%d disabled=%d in_flight_full=%d reserve=%d floor=%d tried=%d",
 		n.Total, n.Healthy, n.Cooling, n.RulesBlocked, n.Paused, n.Disabled, n.InFlightFull, n.Reserve, n.Floor, n.Tried)
+	if n.CreditCap > 0 {
+		s += fmt.Sprintf(" credit_cap=%d", n.CreditCap)
+	}
+	return s
 }
 
 // NoPickForRealm 复刻 pick 的排除顺序给账号归类。tried 为 nil 时不计轮转。
@@ -59,6 +64,8 @@ func (p *Pool) NoPickForRealm(model, realm string, tried map[string]bool) NoPick
 			n.Paused++
 		case p.inFlightFull(e):
 			n.InFlightFull++
+		case p.creditCapBlockedLocked(e):
+			n.CreditCap++
 		case p.reserveBlocked(e, p.modelFreeOf(e, model)):
 			n.Reserve++
 		case model != "" && e.blockedByRules(model):
