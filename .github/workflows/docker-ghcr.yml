@@ -99,6 +99,7 @@ jobs:
           provenance: false
 
       # 合并前挡住「能构建但起不来」：起容器打 healthz，起不来直接红。
+      # 空账号池时 /healthz 返回 503（池不可服务）属预期，探活只要求 HTTP 有响应且状态合法。
       - name: Smoke test（PR：起容器验 healthz）
         if: github.event_name == 'pull_request'
         run: |
@@ -107,12 +108,17 @@ jobs:
           docker run -d --name wb2api-smoke "$img"
           trap 'docker rm -f wb2api-smoke >/dev/null 2>&1 || true' EXIT
           for _ in $(seq 1 30); do
-            if body=$(docker exec wb2api-smoke wget -qO- http://127.0.0.1:7863/healthz 2>/dev/null); then
-              echo "healthz: $body"
-              exit 0
+            code=$(docker exec wb2api-smoke wget -S -O /dev/null http://127.0.0.1:7863/healthz 2>&1 \
+              | awk '/HTTP\//{print $2; exit}' || true)
+            if [ -n "${code:-}" ]; then
+              echo "healthz HTTP $code"
+              case "$code" in
+                200|503) exit 0 ;;
+                *) echo "unexpected status: $code"; docker logs wb2api-smoke 2>&1 | tail -30; exit 1 ;;
+              esac
             fi
             sleep 2
           done
-          echo "60s 内 healthz 未就绪，容器日志："
+          echo "60s 内 healthz 无响应，容器日志："
           docker logs wb2api-smoke 2>&1 | tail -50
           exit 1
