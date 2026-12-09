@@ -90,6 +90,10 @@ type Config struct {
 	// 用来把「今天怎么突然多花了钱」变成面板上一眼能看到的数（issue #273）。
 	RescueToday func() map[string]int
 
+	// ReleaseRestriction 立即解除 11140 风控连坐的域级暂停（见 server/restrict.go）；
+	// nil 时该接口返回 501。返回「域 → 原本剩余时长」，空 map = 本来就没暂停。
+	ReleaseRestriction func() map[string]string
+
 	// Usage 逐请求用量记录器（nil = 用量接口返回 501）。
 	Usage *usage.Recorder
 	// RequestLog 请求指标与归档（nil = 对应接口返回 501）。
@@ -339,8 +343,10 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.accountDisable)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/pause", p.accountPause)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/resume", p.accountResume)
+	p.mux.HandleFunc("POST /panel/api/restriction/release", p.restrictionRelease)
 	// 账号分组标签（issue #159）：纯管理维度，落 state.json，供面板按组筛选与组内批量。
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/group", p.accountGroup)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remark", p.accountRemark)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/checkin", p.accountCheckin)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/balance", p.accountBalance)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.accountRemove)
@@ -1223,6 +1229,18 @@ func (p *Panel) accountResume(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// restrictionRelease 立即解除 11140 风控连坐的域级暂停（人工判断「这一波过去了」）。
+// 幂等：没有暂停时返回空 map。回显被解除的域与原本剩余时长，前端据此提示。
+func (p *Panel) restrictionRelease(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.ReleaseRestriction == nil {
+		writeErr(w, http.StatusNotImplemented, "restriction release unavailable")
+		return
+	}
+	released := p.cfg.ReleaseRestriction()
+	log.Printf("panel: 手动解除风控连坐暂停 %v", released)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "released": released})
+}
+
 // accountGroup 设置 / 清除账号分组标签（body: {"group":"..."}，空串 = 取消分组）。
 // 纯管理维度：不参与选号 / 计费 / 鉴权，只影响面板按组筛选与组内批量操作。
 // 返回库里真正落下的值——超长会被池层截断，前端据此回显而不是显示用户输入的原值。
@@ -1244,6 +1262,28 @@ func (p *Panel) accountGroup(w http.ResponseWriter, r *http.Request) {
 		group = st.Group
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "group": group})
+}
+
+// accountRemark 设置 / 清除账号备注（body: {"remark":"..."}，空串 = 清除）。
+// 纯管理维度：落 state.json，跨浏览器保留；与 accountGroup 同形。
+func (p *Panel) accountRemark(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	var req struct {
+		Remark string `json:"remark"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if !p.cfg.Pool.SetRemark(uid, req.Remark) {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	remark := ""
+	if st, ok := p.cfg.Pool.Status(uid); ok {
+		remark = st.Remark
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "remark": remark})
 }
 
 // accountCheckin 单号签到：DailyCheckin + 余额查询解冻（已签到等业务错误不阻塞余额刷新），
