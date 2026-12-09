@@ -2,7 +2,7 @@ name: docker-ghcr
 
 # 多架构镜像（amd64/arm64）自动构建并发布到 ghcr.io：
 #   - push 到 main / 打 v* tag / 手动触发 → 构建并推送
-#   - PR 不构建：镜像只服务生产发布，PR 阶段省掉一次 QEMU 多架构构建
+#   - PR 触碰构建相关文件 → 只构建 amd64 并起容器跑 healthz，坏镜像挡在合并前
 # tag 说明：main 推 latest + main + sha-xxxxxx；时间标签 v2026.9.26.711 推同名镜像 tag
 on:
   push:
@@ -12,13 +12,25 @@ on:
       - ".github/workflows/autobot.yml"
       - "AutoBot.yml"
       - "scripts/autobot.py"
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "go.mod"
+      - "go.sum"
+      - "cmd/**"
+      - "internal/**"
+      - "scripts/**"
+      - "*.sh"
+      - "config.example.json"
+      - ".github/workflows/docker-ghcr.yml"
   workflow_dispatch:
 
-# 并发组：main/tag 按引用串行——发版时 main+tag 同推不再双跑
+# 并发组：PR 取消过时构建；main/tag 按引用串行——发版时 main+tag 同推不再双跑
 # 同一份代码的多架构构建（QEMU arm64 一次不便宜）。
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   REGISTRY: ghcr.io
@@ -35,13 +47,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up QEMU（arm64 交叉模拟）
+      - name: Set up QEMU（arm64 交叉模拟，仅发布构建需要）
+        if: github.event_name != 'pull_request'
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
 
       - name: Login to GHCR
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -66,17 +80,39 @@ jobs:
             type=ref,event=branch
             type=match,pattern=v(.*),group=1
             type=sha,format=short
+            type=raw,value=pr-check,enable=${{ github.event_name == 'pull_request' }}
 
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          # PR 只验 amd64（不跑 QEMU arm64）；发布才出多架构
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
           build-args: APP_VERSION=${{ env.APP_VERSION }}
-          push: true
+          push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           # 关闭 provenance attestation：避免 ghcr 页面出现 unknown/unknown 架构条目
           provenance: false
+
+      # 合并前挡住「能构建但起不来」：起容器打 healthz，起不来直接红。
+      - name: Smoke test（PR：起容器验 healthz）
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          img="$(echo "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:pr-check" | tr '[:upper:]' '[:lower:]')"
+          docker run -d --name wb2api-smoke "$img"
+          trap 'docker rm -f wb2api-smoke >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if body=$(docker exec wb2api-smoke wget -qO- http://127.0.0.1:7863/healthz 2>/dev/null); then
+              echo "healthz: $body"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "60s 内 healthz 未就绪，容器日志："
+          docker logs wb2api-smoke 2>&1 | tail -50
+          exit 1
