@@ -2,14 +2,8 @@ name: binaries
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-    paths-ignore:
-      - ".github/workflows/autobot.yml"
-      - "AutoBot.yml"
-      - "scripts/autobot.py"
-  # PR 阶段也要跑：此前只有 push/tag 触发，等于合并前零门禁，坏代码合进 main
-  # 才第一次跑 go test。fork PR 拿不到 contents: write，只会构建不会发版。
+  # PR 阶段只跑测试门禁；产物只在打 tag / 手动触发时构建，日常不烧六平台打包。
   pull_request:
   workflow_dispatch:
 
@@ -36,14 +30,21 @@ jobs:
 
       # ponytail: 标签发版用标签名，避免 CI 时钟和标签差一分钟变成两个号。
       - name: version
+        id: version
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
           else
             echo "VERSION=$(TZ=Asia/Shanghai date +%Y.%-m.%-d.%-H%M)" >> "$GITHUB_ENV"
           fi
+          if [[ "$GITHUB_REF" == refs/tags/v* || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: build
+        if: steps.version.outputs.build == 'true'
         run: |
           set -euo pipefail
           # ponytail: 包结构跟上游一样；主程序 windows/linux/darwin × amd64/arm64
@@ -72,31 +73,37 @@ jobs:
 
       # ponytail: 四个 upload，每个系统架构一个 artifact。matrix 等构建时间不够再用。
       - uses: actions/upload-artifact@v4
+        if: steps.version.outputs.build == 'true'
         with:
           name: wb2api-panel-${{ env.VERSION }}-windows-amd64
           path: dist/windows-amd64
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
+        if: steps.version.outputs.build == 'true'
         with:
           name: wb2api-panel-${{ env.VERSION }}-windows-arm64
           path: dist/windows-arm64
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
+        if: steps.version.outputs.build == 'true'
         with:
           name: wb2api-panel-${{ env.VERSION }}-linux-amd64
           path: dist/linux-amd64
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
+        if: steps.version.outputs.build == 'true'
         with:
           name: wb2api-panel-${{ env.VERSION }}-linux-arm64
           path: dist/linux-arm64
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
+        if: steps.version.outputs.build == 'true'
         with:
           name: wb2api-panel-${{ env.VERSION }}-darwin-amd64
           path: dist/darwin-amd64
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
+        if: steps.version.outputs.build == 'true'
         with:
           name: wb2api-panel-${{ env.VERSION }}-darwin-arm64
           path: dist/darwin-arm64
