@@ -156,7 +156,7 @@ func (p *Pool) Revive(uid string) bool {
 	e.consecutiveFails = 0
 	e.degradeUntil = time.Time{}
 	e.creditCapBlocked = false
-	e.dailyCreditUsed = 0
+	e.creditCapUsed = 0
 	p.dirty.Store(true)
 	return true
 }
@@ -255,8 +255,8 @@ func (p *Pool) ReenableIfCredits(uid string, remain, total int64) {
 		}
 		if remain > prev && e.creditCapBlocked {
 			e.creditCapBlocked = false
-			e.dailyCreditUsed = 0
-			e.dailyCreditDay = cst.Day(time.Now())
+			e.creditCapUsed = 0
+			e.creditCapDay = cst.Day(time.Now())
 			if strings.HasPrefix(e.reason, "account_daily_credit_limit") {
 				e.reason = ""
 			}
@@ -358,17 +358,20 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 	}
 	if credit > 0 {
 		// 单账号日出账统计与限额冷却（超限后冷却至下次成功获取积分）。
+		// 账本与上游 dailySpent 分开记：上面 noteDailySpendLocked 按自然日翻篇（供
+		// pool.daily_credit_limit 与面板「今日已用」），本账在获得积分时也翻篇，
+		// 对应 account_daily_credit_limit* 的「到线→冷却→下次签到重新计」语义。
 		day := cst.Day(time.Now())
-		if e.dailyCreditDay != day {
-			e.dailyCreditDay = day
-			e.dailyCreditUsed = 0
+		if e.creditCapDay != day {
+			e.creditCapDay = day
+			e.creditCapUsed = 0
 		}
-		e.dailyCreditUsed += credit
-		if lim := p.accountCreditLimitLocked(e); lim > 0 && e.dailyCreditUsed >= lim && !e.creditCapBlocked {
+		e.creditCapUsed += credit
+		if lim := p.accountCreditLimitLocked(e); lim > 0 && e.creditCapUsed >= lim && !e.creditCapBlocked {
 			e.creditCapBlocked = true
-			e.reason = fmt.Sprintf("account_daily_credit_limit: %.2f/%.2f", e.dailyCreditUsed, lim)
+			e.reason = fmt.Sprintf("account_daily_credit_limit: %.2f/%.2f", e.creditCapUsed, lim)
 			p.dirty.Store(true)
-			log.Printf("[pool] account %s hit daily credit limit %.2f/%.2f, cooled until next credit earn", logfmt.UID8(uid), e.dailyCreditUsed, lim)
+			log.Printf("[pool] account %s hit daily credit limit %.2f/%.2f, cooled until next credit earn", logfmt.UID8(uid), e.creditCapUsed, lim)
 		}
 		// 小数积分保留（上游 PR #104）：整数 credits 只作对外口径（最近整数），
 		// 亚积分消耗存 creditsRemainder —— 10 次 0.1 扣费不再被四舍五入吞掉。

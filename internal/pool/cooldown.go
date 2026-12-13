@@ -24,8 +24,8 @@ func (p *Pool) SetCredits(uid string, credits, total int64) {
 		e.creditsTotal = total
 		if credits > prev && e.creditCapBlocked {
 			e.creditCapBlocked = false
-			e.dailyCreditUsed = 0
-			e.dailyCreditDay = cst.Day(time.Now())
+			e.creditCapUsed = 0
+			e.creditCapDay = cst.Day(time.Now())
 			if strings.HasPrefix(e.reason, "account_daily_credit_limit") {
 				e.reason = ""
 			}
@@ -151,8 +151,8 @@ func (p *Pool) SetCreditsSnapshot(uid string, s CreditsSnapshot) {
 	e.expiryBuckets = buckets
 	if credits > prev && e.creditCapBlocked {
 		e.creditCapBlocked = false
-		e.dailyCreditUsed = 0
-		e.dailyCreditDay = cst.Day(now)
+		e.creditCapUsed = 0
+		e.creditCapDay = cst.Day(now)
 		if strings.HasPrefix(e.reason, "account_daily_credit_limit") {
 			e.reason = ""
 		}

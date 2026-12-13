@@ -476,7 +476,7 @@ func (p *Pool) creditCapBlockedLocked(e *entry) bool {
 	if e.creditCapBlocked {
 		return true
 	}
-	return e.dailyCreditDay == cst.Day(time.Now()) && e.dailyCreditUsed >= lim
+	return e.creditCapDay == cst.Day(time.Now()) && e.creditCapUsed >= lim
 }
 
 // SetDegrade 注入连败降权参数（main 从 config 解析后调用，issue #114）。
