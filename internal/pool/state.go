@@ -156,7 +156,7 @@ func (p *Pool) Revive(uid string) bool {
 	e.consecutiveFails = 0
 	e.degradeUntil = time.Time{}
 	e.creditCapBlocked = false
-	e.dailyCreditUsed = 0
+	e.creditCapUsed = 0
 	p.dirty.Store(true)
 	return true
 }
@@ -255,8 +255,8 @@ func (p *Pool) ReenableIfCredits(uid string, remain, total int64) {
 		}
 		if remain > prev && e.creditCapBlocked {
 			e.creditCapBlocked = false
-			e.dailyCreditUsed = 0
-			e.dailyCreditDay = cst.Day(time.Now())
+			e.creditCapUsed = 0
+			e.creditCapDay = cst.Day(time.Now())
 			if strings.HasPrefix(e.reason, "account_daily_credit_limit") {
 				e.reason = ""
 			}
@@ -315,7 +315,7 @@ func (p *Pool) NoteSuccess(uid string) {
 // NoteModelCost 记录一次实测扣费观测，更新该 (账号, 模型) 的成本账本，并顺带
 // 扣减账号余额（credits/creditsExpiring/最早到期批次）。credit 为上游 usage.credit（本次真实
 // 扣费=消耗量），tokens 为本次请求的 token 总数（prompt+completion，用于折算单位
-// 成本）。tokens<=0 时不记录：无法折算单价，记进去会污染账本。
+// 成本）。tokens<=0 时不记单价账本：无法折算单价，记进去会污染；每日预算照记。
 //
 // 用 EMA 平滑（alpha=0.3，约 5 次观测收敛）：单次异常值不主导选号决策。
 // 账本持久化到 state.json（stateAccount.ModelCosts）：重启后成本知识保留，
@@ -331,13 +331,16 @@ func (p *Pool) NoteSuccess(uid string) {
 // （ReenableIfCredits/SetCreditsDetailed 以 authoritative 余额重置），扣减只是
 // 两次签到之间的内插估计；credit=0（免费请求）不动余额。
 func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
-	if uid == "" || model == "" || tokens <= 0 || math.IsNaN(credit) || math.IsInf(credit, 0) || credit < 0 {
+	if uid == "" || model == "" || math.IsNaN(credit) || math.IsInf(credit, 0) || credit < 0 {
 		return
 	}
 	// 单价按每千 token 归一，消除请求长度差异。
-	per1k := credit / float64(tokens) * 1000
-	if math.IsInf(per1k, 0) {
-		per1k = math.MaxFloat64
+	per1k := 0.0
+	if tokens > 0 {
+		per1k = credit / float64(tokens) * 1000
+		if math.IsInf(per1k, 0) {
+			per1k = math.MaxFloat64
+		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -345,19 +348,30 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 	if !ok {
 		return
 	}
+	// 每日预算先记：实扣一律计入（跨模型求和），与能否折算单价无关——3D 按次计费
+	// 没有 token 观测，也必须算进当日已用，否则满额判定漏掉整条计费线。
+	p.noteDailySpendLocked(e, credit)
+	if tokens <= 0 {
+		// 单价账本要有 token 才能折算；余额插值扣减也不做（与引入本功能前一致，
+		// 本次只补日耗，不改 3D 的余额口径）。
+		return
+	}
 	if credit > 0 {
 		// 单账号日出账统计与限额冷却（超限后冷却至下次成功获取积分）。
+		// 账本与上游 dailySpent 分开记：上面 noteDailySpendLocked 按自然日翻篇（供
+		// pool.daily_credit_limit 与面板「今日已用」），本账在获得积分时也翻篇，
+		// 对应 account_daily_credit_limit* 的「到线→冷却→下次签到重新计」语义。
 		day := cst.Day(time.Now())
-		if e.dailyCreditDay != day {
-			e.dailyCreditDay = day
-			e.dailyCreditUsed = 0
+		if e.creditCapDay != day {
+			e.creditCapDay = day
+			e.creditCapUsed = 0
 		}
-		e.dailyCreditUsed += credit
-		if lim := p.accountCreditLimitLocked(e); lim > 0 && e.dailyCreditUsed >= lim && !e.creditCapBlocked {
+		e.creditCapUsed += credit
+		if lim := p.accountCreditLimitLocked(e); lim > 0 && e.creditCapUsed >= lim && !e.creditCapBlocked {
 			e.creditCapBlocked = true
-			e.reason = fmt.Sprintf("account_daily_credit_limit: %.2f/%.2f", e.dailyCreditUsed, lim)
+			e.reason = fmt.Sprintf("account_daily_credit_limit: %.2f/%.2f", e.creditCapUsed, lim)
 			p.dirty.Store(true)
-			log.Printf("[pool] account %s hit daily credit limit %.2f/%.2f, cooled until next credit earn", logfmt.UID8(uid), e.dailyCreditUsed, lim)
+			log.Printf("[pool] account %s hit daily credit limit %.2f/%.2f, cooled until next credit earn", logfmt.UID8(uid), e.creditCapUsed, lim)
 		}
 		// 小数积分保留（上游 PR #104）：整数 credits 只作对外口径（最近整数），
 		// 亚积分消耗存 creditsRemainder —— 10 次 0.1 扣费不再被四舍五入吞掉。
@@ -581,7 +595,7 @@ func (p *Pool) CapacityForModel(model, realm string) (modelAvailable, poolAvaila
 			poolAvailable++
 		}
 		if (realm == "" || e.a.Realm() == realm) && e.healthyForModel(now, model) &&
-			!p.floorBlockedForRealmModel(e, model, realm, now) {
+			!p.floorBlockedForRealmModel(e, model, realm, now) && !p.dailyCapped(e, now) {
 			modelAvailable++
 		}
 	}
@@ -600,7 +614,7 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 		return nil
 	}
 	now := time.Now()
-	if !p.selectable(e, now, model) {
+	if !p.selectable(e, now, model, true) {
 		return nil
 	}
 	// 积分保底（粘性路径）：与 pick 的 floorBlocked 同判据——触底 + 收费即拦
@@ -630,7 +644,7 @@ func (p *Pool) PickByUID(uid string) *auth.Auth {
 		return nil
 	}
 	now := time.Now()
-	if !p.selectable(e, now, "") {
+	if !p.selectable(e, now, "", true) {
 		return nil
 	}
 	e.lastUsed = now
@@ -767,11 +781,17 @@ func (p *Pool) AllHardCreditForRealm(realm string) bool {
 // 「0 = 未知」同口径）——从未查过余额的账号不受影响，否则全新装机看起来整池不可用。
 // modelFree=true（请求模型是免费档）时恒 false：额度耗尽连 x0.00 免费档也会 429 14018，
 // 见底的号要把最后额度留给免费模型（保命模式付费/免费档分流，借鉴 swysgh/workbuddy2api）。
-func (p *Pool) reserveBlocked(e *entry, modelFree bool) bool {
+// 阈值优先级：账号级覆盖 > 按域 > 全局（见 reserveThresholdFor）。
+// continuation=true（这个号已经在服务当前会话）时按硬线判，反之按软线（见
+// reserveSoftThresholdFor）——软线只用来停新会话，避免在临界点把暖缓存的老会话换走。
+func (p *Pool) reserveBlocked(e *entry, modelFree, continuation bool) bool {
 	if modelFree {
 		return false
 	}
-	t := p.reserveThreshold(e.a.Realm())
+	t := p.reserveThresholdFor(e)
+	if !continuation {
+		t = p.reserveSoftThresholdFor(e)
+	}
 	return t > 0 && e.creditsTotal > 0 && e.credits <= t
 }
 
@@ -829,11 +849,62 @@ func (p *Pool) sharePoolLocked(cands []*entry) []*entry {
 	return out
 }
 
+// SetDailyCreditLimit 注入每账号每日积分预算（0 = 关闭）。热生效：改配置下一次 pick
+// 即生效。不落 state.json——config 是事实源，重启由 main 重新注入（同 SetAccountPriority）。
+func (p *Pool) SetDailyCreditLimit(v float64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.dailyCreditLimit = v
+}
+
+// noteDailySpendLocked 把一笔实扣计入账号当日累计（跨模型求和）。调用方持 p.mu。
+//
+// 预算关闭（dailyCreditLimit<=0）也记：面板/上游插件要展示「今日已用」，且运维中途
+// 打开预算时当天立即有效，不必等到明天 0 点。长尾成本只是一次 float 加法，没有分配。
+func (p *Pool) noteDailySpendLocked(e *entry, credit float64) {
+	if credit <= 0 {
+		return
+	}
+	today := cst.Day(time.Now())
+	if e.dailyDay != today {
+		e.dailyDay = today
+		e.dailySpent = 0
+	}
+	e.dailySpent += credit
+	p.dirty.Store(true)
+}
+
+// dailySpentOn 返回 day == e.dailyDay 时的当日累计；跨天（或从未记账）视为 0。
+//
+// 读侧不写状态：selectable 持写锁、statusOf 走 RLock，只有 NoteModelCost 能真正清零，
+// 否则 RLock 路径改 entry 就是数据竞争。跨天不清内存，下次记账时顺手翻篇。
+func (e *entry) dailySpentOn(day string) float64 {
+	if e.dailyDay != day {
+		return 0
+	}
+	return e.dailySpent
+}
+
+// dailyCapped 报告该账号是否已用完当日预算（limit<=0 = 未启用，恒 false）。
+// 判据与上游一致：spent >= limit（等于上限也算满）。
+func (p *Pool) dailyCapped(e *entry, now time.Time) bool {
+	if p.dailyCreditLimit <= 0 {
+		return false
+	}
+	return e.dailySpentOn(cst.Day(now)) >= p.dailyCreditLimit
+}
+
 // selectable 选号判据（调用方须持锁）：健康（model 非空走 6004 模型豁免口径）+
-// 未占满在途 + 未因保留积分停牌（免费档豁免，见 modelFreeOf）。选号入口统一走这里，
-// 「不可选」的 policy 只此一处。
-func (p *Pool) selectable(e *entry, now time.Time, model string) bool {
-	if p.inFlightFull(e) || p.creditCapBlockedLocked(e) || p.reserveBlocked(e, p.modelFreeOf(e, model)) {
+// 未占满在途 + 单账号日出账限额未拦（creditCapBlocked，pool.account_daily_credit_limit*）
+// + 未因保留积分停牌（免费档豁免，见 modelFreeOf）+ 当日预算未用完
+// （dailyCapped，免费档不豁免）。选号入口统一走这里，「不可选」的 policy 只此一处。
+func (p *Pool) selectable(e *entry, now time.Time, model string, continuation bool) bool {
+	if p.inFlightFull(e) || p.creditCapBlockedLocked(e) || p.reserveBlocked(e, p.modelFreeOf(e, model), continuation) {
+		return false
+	}
+	// 每日积分预算：当日实扣到线即让位，其他号继续接单。
+	// 免费档不豁免——预算管的是「这个号今天还能烧多少分」，与模型是否收费无关。
+	if p.dailyCapped(e, now) {
 		return false
 	}
 	if model != "" {
@@ -864,8 +935,11 @@ func (p *Pool) ServableForRealm(realm string) bool {
 		if p.inFlightFull(e) {
 			continue
 		}
-		if p.reserveBlocked(e, false) {
+		if p.reserveBlocked(e, false, false) {
 			continue // 保留积分停牌号不接单 → 不算可服务（同 inFlightFull 口径；探活无模型上下文，按付费口径）
+		}
+		if p.dailyCapped(e, now) {
+			continue // 当日满额：到明天 0 点才会恢复，不算可服务
 		}
 		// 存在性语义：账号级 healthy，或处于模型级豁免形态（6004 单模型软冷却——
 		// 对触发模型不可用，对其他模型仍可选）。探活无请求模型上下文，取"存在可服务
@@ -896,7 +970,10 @@ func (p *Pool) SlotWaitForRealm(model, realm string) bool {
 		if !e.healthyForModel(now, model) {
 			continue
 		}
-		if p.inFlightFull(e) && !p.reserveBlocked(e, p.modelFreeOf(e, model)) {
+		if p.dailyCapped(e, now) {
+			continue // 满额要等到次日 0 点，等名额不会变好（同 reserveBlocked 口径）
+		}
+		if p.inFlightFull(e) && !p.reserveBlocked(e, p.modelFreeOf(e, model), false) {
 			return true
 		}
 	}
@@ -926,7 +1003,8 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		// 每模型一行（modelCooldowns 内未到期的条目），多模型同时限流全部展示。
 		// 到期判据 = 该模型的独立冷却 until 未过；条件满足才输出，随到期自然消失，
 		// 普通软冷却（无模型级表）/硬冷却不产生台账（零回归）。
-		ReserveBlocked:           p.reserveBlocked(e, false),
+		ReserveBlocked:           p.reserveBlocked(e, false, false),
+		ReserveThreshold:         p.reserveThresholdFor(e),
 		RateLimitedModels:        p.rateLimitedModelsLocked(e, now),
 		Realm:                    e.a.Realm(),
 		Domain:                   e.a.Domain,
@@ -936,6 +1014,9 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Credits:                  activeCredits(e.credits, e.disabled),
 		CreditsTotal:             activeCredits(e.creditsTotal, e.disabled),
 		CreditsRaw:               e.credits,
+		DailyCreditSpent:         e.dailySpentOn(cst.Day(now)),
+		DailyCreditLimit:         p.dailyCreditLimit,
+		DailyCreditCapped:        p.dailyCapped(e, now),
 		LatencyEWMA:              latencySnapshot(e),
 		CreditsExpiring:          e.creditsExpiring,
 		CreditsEarliestExpiry:    e.creditsEarliestExpiry,
