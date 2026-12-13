@@ -322,9 +322,9 @@ type entry struct {
 	creditCapDay     string
 	creditCapUsed    float64
 	creditCapBlocked bool
-	coolKind       CoolKind
-	until          time.Time // 冷却截止（即时冷却：CoolSoft 429 / CoolHard 余额耗尽）
-	disabled       bool
+	coolKind         CoolKind
+	until            time.Time // 冷却截止（即时冷却：CoolSoft 429 / CoolHard 余额耗尽）
+	disabled         bool
 	// paused 暂停选号：与 disabled 正交。置位后退出选号候选（healthy 判否），
 	// 但保号任务遍历只按 Disabled 过滤，故 paused 号天然继续参与签到 / 活跃上报 /
 	// 保活 / 余额刷新。持久化（state.json），跨重启不丢。
@@ -682,9 +682,9 @@ type stateAccount struct {
 	LastCheckinDay string `json:"last_checkin_day,omitempty"`
 	// CreditCapDay / CreditCapUsed 自研日出账限额的账本（见 entry.creditCapUsed）：
 	// 与上游 DailyCreditSpent/Day 分开落盘，翻篇规则不同（本账按上次获得积分翻篇）。
-	CreditCapDay     string  `json:"credit_cap_day,omitempty"`
-	CreditCapUsed    float64 `json:"credit_cap_used,omitempty"`
-	CreditCapBlocked bool    `json:"credit_cap_blocked,omitempty"`
+	CreditCapDay     string     `json:"credit_cap_day,omitempty"`
+	CreditCapUsed    float64    `json:"credit_cap_used,omitempty"`
+	CreditCapBlocked bool       `json:"credit_cap_blocked,omitempty"`
 	TokenUsage       TokenUsage `json:"token_usage,omitempty"`
 	// 运行态计数（soft_streak/session_dead_fails/credits_expiring）不用 omitempty：
 	// 零值缺失会让人误以为"没记录"，实际是零值被省略。
